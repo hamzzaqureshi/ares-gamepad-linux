@@ -35,13 +35,13 @@ The controller expects a 255-byte USB descriptor request. Linux sends 9 bytes by
 Enabling `usbcore` quirk `'r'` makes Linux request 255 bytes directly and keeps the gamepad in yellow XInput mode.
 
 ```mermaid
-sequenceDiagram
-    participant Host as Linux
-    participant Pad as Ares Pro
-    Host->>Pad: Default GET_DESCRIPTOR (9 bytes)
-    Pad-->>Host: Error -71 (drops to Green HID, no rumble)
-    Host->>Pad: Quirk 'r' GET_DESCRIPTOR (255 bytes)
-    Pad-->>Host: Full response (stays in Yellow XInput + rumble)
+flowchart LR
+    subgraph Before["Without fix (default)"]
+        A1["Linux: request 9 bytes"] --> B1["Ares Pro: error -71"] --> C1["Green HID (no rumble)"]
+    end
+    subgraph After["With fix (quirk 'r')"]
+        A2["Linux: request 255 bytes"] --> B2["Ares Pro: full response"] --> C2["Yellow XInput (rumble works)"]
+    end
 ```
 
 ## Uninstall
