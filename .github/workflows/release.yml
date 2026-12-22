@@ -1,0 +1,60 @@
+name: Release Source Tarballs
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify .tar.gz, .tar.bz2, and .zip source archives
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          NAME="ares-gamepad-linux-${VERSION}"
+          mkdir -p dist
+          git archive --format=tar --prefix="${NAME}/" "${TAG}" | gzip -9n > "dist/${NAME}.tar.gz"
+          git archive --format=tar --prefix="${NAME}/" "${TAG}" | bzip2 -9 > "dist/${NAME}.tar.bz2"
+          git archive --format=zip --prefix="${NAME}/" "${TAG}" > "dist/${NAME}.zip"
+          tar -tzf "dist/${NAME}.tar.gz" >/dev/null
+          tar -tjf "dist/${NAME}.tar.bz2" >/dev/null
+          unzip -tq "dist/${NAME}.zip" >/dev/null
+          (cd dist && sha256sum "${NAME}.tar.gz" "${NAME}.tar.bz2" "${NAME}.zip" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/ares-gamepad-linux-*.tar.gz
+            dist/ares-gamepad-linux-*.tar.bz2
+            dist/ares-gamepad-linux-*.zip
+            dist/SHA256SUMS

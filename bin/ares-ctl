@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-ares-ctl — Management and diagnostic CLI for Cosmic Byte Ares Pro on Linux.
+ares-ctl — Status, rumble test, and quirk helper for Cosmic Byte Ares Pro on Linux.
 """
-import sys
+import argparse
+import glob
 import os
 import subprocess
-import glob
+import sys
+import time
 
 USE_COLOR = sys.stdout.isatty()
 GREEN = "\033[1;32m" if USE_COLOR else ""
@@ -16,153 +18,250 @@ BOLD = "\033[1m" if USE_COLOR else ""
 RESET = "\033[0m" if USE_COLOR else ""
 
 QUIRKS_PARAM = "/sys/module/usbcore/parameters/quirks"
-REQUIRED_QUIRK_SUBSTR = "045e:02fd:r"
+REQUIRED_QUIRKS = (
+    "045e:02fd:r",
+    "3537:0575:r",
+    "3537:100b:r",
+    "3537:1052:r",
+    "3537:1053:r",
+    "20bc:5001:r",
+    "2563:0575:r",
+    "2563:028e:r",
+    "2c16:a2b3:r",
+)
 
 KNOWN_IDS = {
-    ("045e", "02fd"): ("Wired USB", "Yellow (Genuine XInput)", "xpad"),
-    ("3537", "0575"): ("2.4GHz Wireless Dongle (Idle)", "Yellow Ready", "xpad"),
-    ("3537", "100b"): ("2.4GHz Wireless Dongle (Active)", "Yellow (Genuine XInput)", "xpad"),
-    ("3537", "1052"): ("Wired USB", "Green (Android HID fallback)", "hid-generic"),
-    ("3537", "1053"): ("Wired USB", "Yellow (Flashed XInput)", "xpad"),
-    ("20bc", "5001"): ("2.4GHz Wireless Dongle", "Green/Generic fallback", "hid-generic"),
-    ("2c16", "a2b3"): ("2.4GHz Wireless Dongle", "Yellow (Genuine XInput)", "xpad"),
-    ("057e", "2009"): ("Wired / Wireless", "Red (Nintendo Switch mode)", "hid-nintendo"),
+    ("045e", "02fd"): ("Wired USB", "Yellow (XInput)", "xpad"),
+    ("3537", "0575"): ("2.4GHz Dongle (Idle)", "Yellow Ready", "xpad"),
+    ("3537", "100b"): ("2.4GHz Dongle (Active)", "Yellow (XInput)", "xpad"),
+    ("3537", "1052"): ("Wired USB", "Green (Android HID)", "hid-generic"),
+    ("3537", "1053"): ("Wired USB", "Yellow (XInput)", "xpad"),
+    ("20bc", "5001"): ("2.4GHz Dongle", "Green (Generic HID)", "hid-generic"),
+    ("2c16", "a2b3"): ("2.4GHz Dongle", "Yellow (XInput)", "xpad"),
+    ("057e", "2009"): ("Wired / Wireless", "Red (Switch)", "hid-nintendo"),
 }
 
 
-def get_quirks():
-    if os.path.exists(QUIRKS_PARAM):
-        try:
-            with open(QUIRKS_PARAM, "r") as f:
-                return f.read().strip()
-        except Exception:
-            return ""
-    return ""
+def merge_quirks(current, required=REQUIRED_QUIRKS):
+    """Merge required quirk entries into an existing comma-separated quirks string."""
+    existing = [q.strip() for q in current.split(",") if q.strip()]
+    seen = set(existing)
+    for entry in required:
+        if entry not in seen:
+            existing.append(entry)
+            seen.add(entry)
+    return ",".join(existing)
+
+
+def read_quirks():
+    try:
+        with open(QUIRKS_PARAM, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 def find_usb_devices():
     found = []
-    # Use lsusb output
     try:
-        out = subprocess.check_output(["lsusb"], stderr=subprocess.DEVNULL).decode("utf-8")
-        for line in out.splitlines():
-            for (vid, pid), info in KNOWN_IDS.items():
-                if f"{vid}:{pid}" in line.lower():
-                    found.append(((vid, pid), line.strip(), info))
-    except Exception:
-        pass
+        out = subprocess.check_output(["lsusb"], stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return found
+    for line in out.splitlines():
+        lower = line.lower()
+        for (vid, pid), info in KNOWN_IDS.items():
+            if f"{vid}:{pid}" in lower:
+                found.append(((vid, pid), info))
     return found
 
 
-def find_evdev_devices():
-    devices = []
-    for path in glob.glob("/sys/class/input/event*"):
+def find_evdev_nodes():
+    nodes = []
+    for path in sorted(glob.glob("/sys/class/input/event*")):
         name_path = os.path.join(path, "device", "name")
-        if os.path.exists(name_path):
-            with open(name_path, "r") as f:
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
                 name = f.read().strip()
-            event_name = os.path.basename(path)
-            devices.append((event_name, name))
-    return devices
+        except OSError:
+            continue
+        if any(k in name.lower() for k in ("ares", "xbox", "cyclone", "gamesir")):
+            nodes.append((os.path.basename(path), name))
+    return nodes
 
 
-def cmd_status():
-    print(f"\n{BOLD}{CYAN}=== Cosmic Byte Ares Pro Hardware Status ==={RESET}")
+def cmd_status(_args):
+    print(f"\n{BOLD}{CYAN}Cosmic Byte Ares Pro — Status{RESET}")
 
-    # 1. Kernel Quirk Status
-    quirks = get_quirks()
-    if REQUIRED_QUIRK_SUBSTR in quirks:
-        print(f"[*] Kernel Quirk ('r'):    {GREEN}ACTIVE (Windows 255-byte mode){RESET}")
+    active = {q.strip() for q in read_quirks().split(",") if q.strip()}
+    missing = [q for q in REQUIRED_QUIRKS if q not in active]
+    if not missing:
+        print(f"  USB quirk ('r'):  {GREEN}ACTIVE{RESET}")
     else:
-        print(f"[*] Kernel Quirk ('r'):    {RED}MISSING (Controller may drop to Green mode){RESET}")
-        print(f"    Run: {BOLD}sudo ./install.sh{RESET} to enable.")
+        print(f"  USB quirk ('r'):  {RED}MISSING ({len(missing)}){RESET} (run: sudo ares-ctl fix)")
 
-    # 2. Systemd Persistence Service
     try:
         svc = subprocess.check_output(
             ["systemctl", "is-enabled", "usbcore-quirks.service"],
-            stderr=subprocess.DEVNULL
-        ).decode().strip()
-        print(f"[*] Boot Service:          {GREEN}{svc.upper()}{RESET}")
-    except Exception:
-        print(f"[*] Boot Service:          {YELLOW}NOT INSTALLED{RESET}")
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        print(f"  Boot service:     {GREEN}{svc.upper()}{RESET}")
+    except (OSError, subprocess.CalledProcessError):
+        print(f"  Boot service:     {YELLOW}NOT ENABLED{RESET}")
 
-    # 3. Connected Hardware
     devices = find_usb_devices()
-    print(f"\n{BOLD}[+] USB Hardware Detected:{RESET}")
+    print(f"\n{BOLD}USB Devices:{RESET}")
     if not devices:
-        print(f"    {YELLOW}No Ares Pro or GameSir hardware detected via USB.{RESET}")
-        print(f"    Make sure the cable or 2.4G wireless dongle is plugged in.")
+        print(f"  {YELLOW}No controller or 2.4GHz dongle detected.{RESET}")
     else:
-        for (vid, pid), raw_line, (transport, mode, driver) in devices:
-            is_yellow = "yellow" in mode.lower()
-            mode_color = GREEN if is_yellow else RED
-            print(f"    • ID:        {BOLD}{vid}:{pid}{RESET}")
-            print(f"      Transport: {transport}")
-            print(f"      Mode:      {mode_color}{mode}{RESET}")
-            print(f"      Driver:    {driver}")
+        for (vid, pid), (transport, mode, driver) in devices:
+            color = GREEN if "yellow" in mode.lower() else RED
+            print(f"  {vid}:{pid}  {transport}  |  {color}{mode}{RESET}  |  driver: {driver}")
 
-    # 4. Input Node Status
-    ev_devs = [d for d in find_evdev_devices() if any(k in d[1].lower() for k in ["ares", "xbox", "cyclone", "gamesir"])]
-    if ev_devs:
-        print(f"\n{BOLD}[+] System Input Nodes:{RESET}")
-        for event, name in ev_devs:
-            print(f"    • /dev/input/{event}: {GREEN}{BOLD}{name}{RESET}")
-
+    nodes = find_evdev_nodes()
+    if nodes:
+        print(f"\n{BOLD}Input Nodes:{RESET}")
+        for event, name in nodes:
+            print(f"  /dev/input/{event}  ->  {GREEN}{name}{RESET}")
     print()
 
 
-def cmd_fix():
-    print(f"[*] Applying Linux USB core quirks live...")
-    quirks_str = "045e:02fd:r,3537:0575:r,3537:100b:r,3537:1052:r,3537:1053:r,20bc:5001:r,2563:0575:r,2563:028e:r,2c16:a2b3:r"
-    cmd = f'echo -n "{quirks_str}" | sudo tee /sys/module/usbcore/parameters/quirks > /dev/null'
-    ret = os.system(cmd)
-    if ret == 0:
-        print(f"{GREEN}[OK] Quirks applied! Unplug and replug your controller.{RESET}")
-    else:
-        print(f"{RED}[!] Failed to write quirks. Make sure you have sudo rights.{RESET}")
-
-
-def cmd_test():
-    script_dir = os.path.dirname(os.path.realpath(__file__))
-    test_script = os.path.join(script_dir, "test_rumble.py")
-    if os.path.exists(test_script):
-        os.system(f"python3 {test_script}")
-    else:
-        print(f"{RED}[!] Could not locate test_rumble.py at {test_script}{RESET}")
-
-
-def print_help():
-    print(f"""{BOLD}ares-ctl — Cosmic Byte Ares Pro Management Utility{RESET}
-
-{BOLD}USAGE:{RESET}
-    ares-ctl <command>
-
-{BOLD}COMMANDS:{RESET}
-    {CYAN}status{RESET}    Show connection transport, active LED mode, driver, and quirks
-    {CYAN}test{RESET}      Execute interactive force-feedback haptic rumble tests
-    {CYAN}fix{RESET}       Re-apply USB descriptor quirks live (requires sudo)
-    {CYAN}help{RESET}      Show this help message
-""")
-
-
-def main():
-    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
-        print_help()
-        sys.exit(0)
-
-    cmd = sys.argv[1].lower()
-    if cmd == "status":
-        cmd_status()
-    elif cmd in ("test", "rumble"):
-        cmd_test()
-    elif cmd == "fix":
-        cmd_fix()
-    else:
-        print(f"{RED}[!] Unknown command: {cmd}{RESET}\n")
-        print_help()
+def cmd_fix(_args):
+    print("Applying USB descriptor quirks...")
+    merged = merge_quirks(read_quirks())
+    try:
+        if os.geteuid() == 0:
+            with open(QUIRKS_PARAM, "w", encoding="utf-8") as f:
+                f.write(merged)
+        else:
+            subprocess.run(
+                ["sudo", "tee", QUIRKS_PARAM],
+                input=merged,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+        print(f"{GREEN}[OK]{RESET} Quirks applied. Unplug and replug the controller.")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"{RED}[ERROR]{RESET} Failed to write quirks: {exc}", file=sys.stderr)
         sys.exit(1)
 
 
-if __name__ == '__main__':
+def play_rumble(dev, ecodes, ff, strong, weak, duration_ms):
+    rumble = ff.Rumble(strong_magnitude=strong, weak_magnitude=weak)
+    effect = ff.Effect(
+        ecodes.FF_RUMBLE,
+        -1,
+        0,
+        ff.Trigger(0, 0),
+        ff.Replay(duration_ms, 0),
+        ff.EffectType(ff_rumble_effect=rumble),
+    )
+    effect_id = dev.upload_effect(effect)
+    try:
+        dev.write(ecodes.EV_FF, effect_id, 1)
+        time.sleep(duration_ms / 1000.0)
+    finally:
+        dev.erase_effect(effect_id)
+
+
+def find_gamepad_evdev(evdev, ecodes):
+    fallback = None
+    for path in evdev.list_devices():
+        try:
+            candidate = evdev.InputDevice(path)
+            caps = candidate.capabilities()
+        except OSError:
+            continue
+        if ecodes.EV_FF in caps:
+            if fallback is not None:
+                fallback.close()
+            return candidate, True
+        if fallback is None and ecodes.EV_KEY in caps and ecodes.BTN_GAMEPAD in caps[ecodes.EV_KEY]:
+            fallback = candidate
+        else:
+            candidate.close()
+    return fallback, False
+
+
+def cmd_test(args):
+    if not 1 <= args.duration <= 10000:
+        print(f"{RED}[ERROR]{RESET} --duration must be between 1 and 10000 ms.", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        import evdev
+        from evdev import ecodes, ff
+    except ImportError:
+        print(f"{RED}[ERROR]{RESET} python-evdev is required for rumble tests.", file=sys.stderr)
+        print("Install it with your distro package manager (python-evdev or python3-evdev).", file=sys.stderr)
+        sys.exit(1)
+
+    dev, has_ff = find_gamepad_evdev(evdev, ecodes)
+    if not dev:
+        print(f"{RED}[ERROR]{RESET} No gamepad detected. Check the USB cable or wireless dongle.", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        print(f"Device: {GREEN}{dev.name}{RESET} ({dev.path})")
+        if not has_ff:
+            print(f"{YELLOW}[WARN]{RESET} Force feedback is not available (Green HID mode).")
+            print("Run 'sudo ares-ctl fix', then unplug and replug the controller.")
+            sys.exit(1)
+
+        single = args.left or args.right or args.both or args.pulse
+        if args.left or not single:
+            print("Testing left motor (heavy)...")
+            play_rumble(dev, ecodes, ff, 0xFFFF, 0x0000, args.duration)
+            time.sleep(0.3)
+        if args.right or not single:
+            print("Testing right motor (light)...")
+            play_rumble(dev, ecodes, ff, 0x0000, 0xFFFF, args.duration)
+            time.sleep(0.3)
+        if args.both or not single:
+            print("Testing both motors...")
+            play_rumble(dev, ecodes, ff, 0xFFFF, 0xFFFF, int(args.duration * 1.2))
+            time.sleep(0.3)
+        if args.pulse or not single:
+            print("Testing pulse pattern...")
+            for _ in range(3):
+                play_rumble(dev, ecodes, ff, 0xCCCC, 0xCCCC, 120)
+                time.sleep(0.08)
+                play_rumble(dev, ecodes, ff, 0xFFFF, 0xFFFF, 220)
+                time.sleep(0.3)
+
+        print(f"{GREEN}[OK]{RESET} Rumble test complete.")
+    finally:
+        dev.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ares-ctl",
+        description="Status, rumble test, and quirk helper for Cosmic Byte Ares Pro on Linux.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("status", help="Show USB quirk state, mode, driver, and input node")
+    sub.add_parser("fix", help="Apply USB descriptor quirks immediately")
+
+    p_test = sub.add_parser("test", aliases=["rumble"], help="Run force-feedback rumble test")
+    p_test.add_argument("--left", action="store_true", help="Test left motor only")
+    p_test.add_argument("--right", action="store_true", help="Test right motor only")
+    p_test.add_argument("--both", action="store_true", help="Test both motors")
+    p_test.add_argument("--pulse", action="store_true", help="Test pulse pattern")
+    p_test.add_argument("--duration", type=int, default=800, help="Duration in ms (default: 800)")
+
+    args = parser.parse_args()
+    if args.command == "status":
+        cmd_status(args)
+    elif args.command == "fix":
+        cmd_fix(args)
+    elif args.command in ("test", "rumble"):
+        cmd_test(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
     main()

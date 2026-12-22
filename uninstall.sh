@@ -1,39 +1,39 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Cosmic Byte Ares Pro — Uninstaller Script
-# Restores original system configuration and removes all overrides.
-# ==============================================================================
-
-set -e
+# Remove Cosmic Byte Ares Pro driver, rules, service, and CLI tool.
+set -euo pipefail
 
 KVER="$(uname -r)"
 
 if [ "$EUID" -ne 0 ]; then
-    echo "[*] Requesting sudo rights to remove system components..."
-    sudo -v
+    exec sudo "$0" "$@"
 fi
 
-echo "[1/4] Disabling and removing boot service..."
-sudo systemctl stop usbcore-quirks.service 2>/dev/null || true
-sudo systemctl disable usbcore-quirks.service 2>/dev/null || true
-sudo rm -f /etc/systemd/system/usbcore-quirks.service
-sudo systemctl daemon-reload
+echo "[1/4] Removing boot service..."
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop usbcore-quirks.service 2>/dev/null || true
+    systemctl disable usbcore-quirks.service 2>/dev/null || true
+fi
+rm -f /etc/systemd/system/usbcore-quirks.service
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+fi
 
 echo "[2/4] Removing udev rules..."
-sudo rm -f /etc/udev/rules.d/70-cosmicbyte-ares.rules /etc/udev/rules.d/70-ares-gamesir.rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+rm -f /etc/udev/rules.d/70-cosmicbyte-ares.rules /etc/udev/rules.d/70-ares-gamesir.rules
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules
+    udevadm trigger
+fi
 
-echo "[3/4] Removing custom xpad module override..."
-sudo rm -f "/lib/modules/$KVER/updates/xpad.ko*"
-sudo depmod -a "$KVER"
-sudo rmmod xpad 2>/dev/null || true
-sudo modprobe xpad
+echo "[3/4] Removing xpad driver override..."
+rm -f "/lib/modules/$KVER/updates/xpad.ko"*
+depmod -a "$KVER"
+rmmod xpad 2>/dev/null || true
+modprobe xpad 2>/dev/null || true
 
-echo "[4/4] Removing command-line shortcuts and package hooks..."
-sudo rm -f /usr/local/bin/ares-ctl /usr/local/bin/ares-exam /usr/local/bin/ares-rumble-test
-sudo rm -f /etc/pacman.d/hooks/95-ares-gamepad-xpad.hook
-sudo rm -rf /usr/src/ares-gamepad-linux
+echo "[4/4] Removing CLI tool and hooks..."
+rm -f /usr/local/bin/ares-ctl
+rm -f /etc/pacman.d/hooks/95-ares-gamepad-xpad.hook
+rm -rf /usr/src/ares-gamepad-linux /usr/src/ares-gamepad-linux-*
 
-echo ""
-echo "[SUCCESS] Uninstallation complete! System restored to factory defaults."
+echo "Uninstall complete. System restored to default settings."

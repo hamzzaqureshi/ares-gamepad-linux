@@ -1,85 +1,90 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Cosmic Byte Ares Pro & GameSir Cyclone — Master Linux Installer
-# Configures persistent XInput (Yellow LED) mode, Force-Feedback, and custom naming.
-# ==============================================================================
-
-set -e
+# Plug-and-play Linux installer for Cosmic Byte Ares Pro (wired & 2.4GHz dongle).
+set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KVER="$(uname -r)"
-UPDATES_DIR="/lib/modules/$KVER/updates"
-QUIRKS="045e:02fd:r,3537:0575:r,3537:100b:r,3537:1052:r,3537:1053:r,20bc:5001:r,2563:0575:r,2563:028e:r,2c16:a2b3:r"
+RUNNING_KVER="$(uname -r)"
+KVER="${1:-${KVERSION:-$RUNNING_KVER}}"
+MOD_DIR="/lib/modules/$KVER/updates"
+QUIRK_LIST=(
+    "045e:02fd:r" "3537:0575:r" "3537:100b:r" "3537:1052:r"
+    "3537:1053:r" "20bc:5001:r" "2563:0575:r" "2563:028e:r" "2c16:a2b3:r"
+)
 
-# Color helpers
-if [ -t 1 ]; then
-    GREEN="\033[1;32m"
-    YELLOW="\033[1;33m"
-    CYAN="\033[1;36m"
-    BOLD="\033[1m"
-    RESET="\033[0m"
-else
-    GREEN=""
-    YELLOW=""
-    CYAN=""
-    BOLD=""
-    RESET=""
-fi
-
-echo -e "\n${BOLD}${CYAN}======================================================================${RESET}"
-echo -e "${BOLD}Cosmic Byte Ares Pro — Linux System Setup${RESET}"
-echo -e "${BOLD}${CYAN}======================================================================${RESET}\n"
-
-# Check root / sudo
 if [ "$EUID" -ne 0 ]; then
-    echo -e "${YELLOW}[*] Root permissions required. Requesting sudo access...${RESET}"
-    sudo -v
+    exec sudo "$0" "$@"
 fi
 
-# 1. Apply runtime USB quirk immediately
-echo -e "[1/6] Applying USB descriptor quirk 'r' (Windows 255-byte config)..."
-echo -n "$QUIRKS" | sudo tee /sys/module/usbcore/parameters/quirks > /dev/null
+if [ ! -d "/lib/modules/$KVER/build" ]; then
+    echo "Error: kernel headers not found at /lib/modules/$KVER/build" >&2
+    exit 1
+fi
 
-# 2. Install early-boot systemd persistence service
-echo -e "[2/6] Installing boot service (/etc/systemd/system/usbcore-quirks.service)..."
-sudo cp "$DIR/config/usbcore-quirks.service" /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable usbcore-quirks.service > /dev/null 2>&1 || true
+apply_quirks() {
+    local f="/sys/module/usbcore/parameters/quirks"
+    [ -w "$f" ] || return 0
+    local cur out q
+    cur="$(cat "$f" 2>/dev/null || true)"
+    out="$cur"
+    for q in "${QUIRK_LIST[@]}"; do
+        case ",$out," in
+            *,"$q",*) ;;
+            *) out="${out:+$out,}$q" ;;
+        esac
+    done
+    printf '%s' "$out" > "$f"
+}
 
-# 3. Install udev access rules
-echo -e "[3/6] Installing udev rules (/etc/udev/rules.d/70-cosmicbyte-ares.rules)..."
-sudo cp "$DIR/config/70-cosmicbyte-ares.rules" /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+echo "[1/5] Applying USB descriptor quirk ('r')..."
+apply_quirks
 
-# 4. Compile and install custom xpad driver
-echo -e "[4/6] Compiling xpad driver with 'Cosmic Byte Ares Pro' naming..."
-make -C "$DIR/driver" clean > /dev/null 2>&1 || true
-make -C "$DIR/driver" > /dev/null
+echo "[2/5] Installing boot service and udev rules..."
+install -Dm644 "$DIR/config/usbcore-quirks.service" /etc/systemd/system/usbcore-quirks.service
+install -Dm644 "$DIR/config/70-cosmicbyte-ares.rules" /etc/udev/rules.d/70-cosmicbyte-ares.rules
 
-echo -e "[5/6] Installing kernel module override to $UPDATES_DIR..."
-sudo mkdir -p "$UPDATES_DIR"
-zstd -f -q -19 "$DIR/driver/xpad.ko" -o "/tmp/xpad.ko.zst"
-sudo cp "/tmp/xpad.ko.zst" "$UPDATES_DIR/xpad.ko.zst"
-rm -f "/tmp/xpad.ko.zst"
-sudo depmod -a "$KVER"
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+    systemctl enable usbcore-quirks.service >/dev/null 2>&1 || true
+fi
 
-# Reload kernel module
-sudo rmmod xpad 2>/dev/null || true
-sudo modprobe xpad
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules
+    udevadm trigger
+fi
 
-# 5. Link CLI tools to PATH
-echo -e "[6/6] Installing CLI utilities to /usr/local/bin/..."
-sudo ln -sf "$DIR/bin/ares-ctl" /usr/local/bin/ares-ctl
-sudo ln -sf "$DIR/bin/ares-exam" /usr/local/bin/ares-exam
-sudo ln -sf "$DIR/bin/test_rumble.py" /usr/local/bin/ares-rumble-test
+echo "[3/5] Building xpad driver for kernel $KVER..."
+make -C "$DIR/driver" KVERSION="$KVER" clean >/dev/null 2>&1 || true
+make -C "$DIR/driver" KVERSION="$KVER" >/dev/null
 
-# 6. Install pacman hook on Arch/CachyOS so kernel updates never break the driver
-if [ -d "/etc/pacman.d/hooks" ]; then
-    echo -e "[*] Registering pacman upgrade hook (/etc/pacman.d/hooks/95-ares-gamepad-xpad.hook)..."
-    sudo mkdir -p /usr/src/ares-gamepad-linux
-    sudo cp -r "$DIR/"* /usr/src/ares-gamepad-linux/
-    sudo tee /etc/pacman.d/hooks/95-ares-gamepad-xpad.hook > /dev/null << 'EOF'
+echo "[4/5] Installing kernel module..."
+mkdir -p "$MOD_DIR"
+rm -f "$MOD_DIR/xpad.ko" "$MOD_DIR/xpad.ko.zst" "$MOD_DIR/xpad.ko.xz"
+
+if command -v zstd >/dev/null 2>&1 && ls "/lib/modules/$KVER"/kernel/drivers/input/joystick/xpad.ko.zst >/dev/null 2>&1; then
+    zstd -f -q -19 "$DIR/driver/xpad.ko" -o "$MOD_DIR/xpad.ko.zst"
+elif command -v xz >/dev/null 2>&1 && ls "/lib/modules/$KVER"/kernel/drivers/input/joystick/xpad.ko.xz >/dev/null 2>&1; then
+    xz -c "$DIR/driver/xpad.ko" > "$MOD_DIR/xpad.ko.xz"
+else
+    install -Dm644 "$DIR/driver/xpad.ko" "$MOD_DIR/xpad.ko"
+fi
+
+depmod -a "$KVER"
+if [ "$KVER" = "$RUNNING_KVER" ]; then
+    rmmod xpad 2>/dev/null || true
+    modprobe xpad
+fi
+
+echo "[5/5] Installing ares-ctl CLI..."
+install -Dm755 "$DIR/bin/ares-ctl" /usr/local/bin/ares-ctl
+
+# Keep driver working across kernel upgrades on Arch/CachyOS.
+if [ -d /etc/pacman.d/hooks ]; then
+    if [ "$DIR" != "/usr/src/ares-gamepad-linux" ]; then
+        rm -rf /usr/src/ares-gamepad-linux
+        mkdir -p /usr/src/ares-gamepad-linux
+        cp -a "$DIR/bin" "$DIR/config" "$DIR/driver" "$DIR/install.sh" "$DIR/uninstall.sh" /usr/src/ares-gamepad-linux/
+    fi
+    cat > /etc/pacman.d/hooks/95-ares-gamepad-xpad.hook << 'EOF'
 [Trigger]
 Type = Path
 Operation = Install
@@ -87,17 +92,12 @@ Operation = Upgrade
 Target = usr/lib/modules/*/vmlinuz
 
 [Action]
-Description = Rebuilding ares-gamepad-linux module for updated kernel...
+Description = Rebuilding ares-gamepad-linux driver for updated kernels...
 When = PostTransaction
-Exec = /usr/bin/bash /usr/src/ares-gamepad-linux/install.sh
+Exec = /bin/sh -c 'for d in /usr/lib/modules/*/build; do k=$(basename "$(dirname "$d")"); /usr/bin/bash /usr/src/ares-gamepad-linux/install.sh "$k"; done'
 EOF
 fi
 
-echo -e "\n${BOLD}${GREEN}======================================================================${RESET}"
-echo -e "${BOLD}${GREEN}[SUCCESS] INSTALLATION COMPLETE!${RESET}"
-echo -e "${BOLD}${GREEN}======================================================================${RESET}"
-echo -e "\n${BOLD}Next steps:${RESET}"
-echo -e "  1. If your controller is currently plugged in, ${BOLD}unplug it and plug it back in${RESET}."
-echo -e "  2. The center CB diamond will illuminate ${BOLD}${YELLOW}YELLOW${RESET} (genuine XInput mode)!"
-echo -e "  3. Check status anytime with:  ${CYAN}ares-ctl status${RESET}"
-echo -e "  4. Test haptic rumble with:   ${CYAN}ares-ctl test${RESET} (or ${CYAN}ares-rumble-test${RESET})\n"
+echo ""
+echo "Done. Unplug and replug the controller or 2.4GHz dongle."
+echo "The center LED should turn solid yellow. Run 'ares-ctl status' to check."
